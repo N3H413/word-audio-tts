@@ -94,4 +94,157 @@ def collect(root, target):
                 if errors<=3: print('Skipped audio:',str(exc)[:200],flush=True)
         print(lang,'collection total',count,'decode/write errors',errors,flush=True)
         if count<target: print('WARNING: target not reached',flush=True)
+        del ds
 
+def align(root, target):
+    import torch, soundfile as sf
+    from ctc_forced_aligner import load_audio,load_alignment_model,generate_emissions,preprocess_text,get_alignments,get_spans,postprocess_results
+    load_pilot(root)
+    if not torch.cuda.is_available(): raise RuntimeError('Connect a GPU first.')
+    state=root/'v1_state'/'aligned'; state.mkdir(parents=True,exist_ok=True)
+    pending=[r for r in read_states(root/'v1_state'/'collected') if int(r['train_order'])<=target and not (state/f"{r['utterance_id']}.json").exists()]
+    pending.sort(key=lambda r:(r['language'],int(r['train_order'])))
+    if not pending: print('Nothing new to align.'); return
+    model,tokenizer=load_alignment_model('cuda',dtype=torch.float16); model.eval()
+    print('GPU:',torch.cuda.get_device_name(0),'pending:',len(pending),flush=True)
+    for idx,r in enumerate(pending,1):
+        uid=r['utterance_id']; lang=r['language']; records=[]; error=None
+        try:
+            path=root/r['audio_path']; wave,sr=sf.read(path,dtype='float32')
+            audio=load_audio(str(path),model.dtype,model.device)
+            with torch.inference_mode():
+                emissions,stride=generate_emissions(model,audio,batch_size=1)
+                tokens,starred=preprocess_text(r['normalized_text'],romanize=True,language=ISO[lang],split_size='word',star_frequency='edges')
+                segments,scores,blank=get_alignments(emissions,tokens,tokenizer)
+                spans=get_spans(tokens,segments,blank)
+                timestamps=postprocess_results(starred,spans,stride,scores)
+            for j,s in enumerate(timestamps):
+                start=max(0.,float(s['start'])); end=min(float(r['duration']),float(s['end'])); score=float(s['score'])
+                if not .06<=end-start<=3. or not math.isfinite(score): continue
+                label=words(s['text'])
+                if len(label)!=1: continue
+                clip=wave[int(start*sr):int(end*sr)]
+                if not len(clip): continue
+                cp=root/'chunks'/lang/f'{uid}_{j:03d}.flac'; cp.parent.mkdir(parents=True,exist_ok=True)
+                sf.write(cp,clip,sr)
+                records.append(dict(word=label[0],language=lang,utterance_id=uid,dataset=r['dataset'],speaker_metadata=r.get('speaker_metadata'),
+                    audio_path=str(cp.relative_to(root)),start=start,end=end,duration=end-start,alignment_score=score))
+            del audio,emissions,segments,scores,spans,timestamps,wave
+        except Exception as exc:
+            error=f'{type(exc).__name__}: {exc}'[:500]; records=[]
+            print(uid,error,flush=True)
+            if isinstance(exc,torch.cuda.OutOfMemoryError):
+                # Do not mark OOM done: allow resumption.
+                raise
+        atomic_json(state/f'{uid}.json',{'utterance_id':uid,'chunks':records,'error':error})
+        if idx%25==0 or idx==len(pending): print('Aligned',idx,'/',len(pending),flush=True)
+
+def finalize(root,target):
+    import soundfile as sf
+    pilot,old=load_pilot(root)
+    new=[r for r in read_states(root/'v1_state'/'collected') if int(r['train_order'])<=target]
+    states={s['utterance_id']:s for s in read_states(root/'v1_state'/'aligned')}
+    # Keep collected-but-not-aligned records visible in the manifest and yield denominator.
+    manifest=pilot+new
+    training=[r for r in manifest if r['split']=='train']
+    order={}
+    for lang in SOURCES:
+        for i,r in enumerate([r for r in pilot if r['language']==lang and r['split']=='train'],1): order[r['utterance_id']]=i
+    order.update({r['utterance_id']:int(r['train_order']) for r in new})
+    for r in manifest:
+        r['train_order']=order.get(r['utterance_id'],'')
+        r.setdefault('speaker_id','')
+    by_uid=defaultdict(list)
+    for r in old: by_uid[r['utterance_id']].append(r)
+    for r in new:
+        for c in states.get(r['utterance_id'],{}).get('chunks',[]): by_uid[r['utterance_id']].append(c)
+    valid=[]; audit=[]; pilot_ids={r['utterance_id'] for r in pilot}
+    for r in training:
+        uid=r['utterance_id']; expected=words(r['normalized_text']); pos=0; prev_end=0.; kept=[]; bad=0
+        rows=sorted(by_uid[uid],key=lambda c:float(c['start']))
+        for c in rows:
+            try:
+                label=words(c['word']); start=float(c['start']); end=float(c['end']); score=float(c['alignment_score'])
+                if len(label)!=1 or not all(map(math.isfinite,[start,end,score])) or not (.06-1e-6<=end-start<=3.+1e-6) or start<0 or end>float(r['duration'])+1e-5 or start<prev_end-0.001: raise ValueError('invalid bounds/label')
+                path=root/c['audio_path']; info=sf.info(path)
+                if info.frames<=0 or abs(info.duration-(end-start))>max(.01,2/info.samplerate): raise ValueError('duration mismatch')
+                # Match a subsequence of the transcript, allowing missing tokens but not invented labels.
+                next_pos=expected.index(label[0],pos)
+                pos=next_pos+1; prev_end=end
+                kept.append(dict(c,word=label[0],start=start,end=end,duration=end-start,alignment_score=score,
+                    sample_rate=info.samplerate,frames=info.frames,word_index=next_pos,train_order=order[uid],
+                    revision=r['revision'],speaker_id=r.get('speaker_id') or '',quality_status='structural_pass'))
+            except (ValueError,RuntimeError,OSError,KeyError,TypeError): bad+=1
+        valid.extend(kept)
+        status='pilot' if uid in pilot_ids else ('not_aligned' if uid not in states else ('alignment_error' if states[uid]['error'] else 'aligned'))
+        audit.append(dict(language=r['language'],utterance_id=uid,train_order=order[uid],expected_words=len(expected),raw_chunks=len(rows),valid_chunks=len(kept),rejected_chunks=bad,
+            exact_sequence_match=[x['word'] for x in kept]==expected,status=status))
+    out=root/'dictionary_v1'; out.mkdir(exist_ok=True)
+    write_csv(out/'utterances.csv',manifest); write_csv(out/'word_chunks.csv',valid); write_csv(out/'alignment_validation.csv',audit)
+    lookup={lang:defaultdict(list) for lang in SOURCES}
+    for c in valid:
+        lookup[c['language']][c['word']].append(dict(audio=c['audio_path'],duration=c['duration'],sample_rate=c['sample_rate'],alignment_score=c['alignment_score'],utterance_id=c['utterance_id'],speaker_id=c['speaker_id'],source=c['dataset'],word_index=c['word_index']))
+    for lang in SOURCES:
+        for candidates in lookup[lang].values(): candidates.sort(key=lambda x:x['alignment_score'],reverse=True)
+    atomic_json(out/'word_audio_lookup.json',lookup)
+    results=[]; missing=[]; rng=random.Random(42); listening=[]
+    for lang in SOURCES:
+        tr=[r for r in training if r['language']==lang]; te=[r for r in manifest if r['language']==lang and r['split']=='test']
+        if {' '.join(words(r['normalized_text'])) for r in tr}&{' '.join(words(r['normalized_text'])) for r in te}: raise RuntimeError('Train/test text leakage')
+        sentences=[words(r['normalized_text']) for r in te]; tokens=[w for s in sentences for w in s]; types=set(tokens)
+        actual=len(tr); langvalid=[c for c in valid if c['language']==lang]; langaudit=[a for a in audit if a['language']==lang]
+        for n in sorted(set([n for n in [250,500,1000] if n<=actual]+[actual])):
+            subset=[c for c in langvalid if c['train_order']<=n]; vocab={c['word'] for c in subset}; a=[r for r in langaudit if r['train_order']<=n]
+            results.append(dict(language=lang,training_utterances=n,attempted_utterances=sum(r['status']!='not_aligned' for r in a),valid_chunks=len(subset),vocabulary=len(vocab),alignment_yield_pct=100*len(subset)/sum(r['expected_words'] for r in a),token_coverage_pct=100*sum(w in vocab for w in tokens)/len(tokens),type_coverage_pct=100*len(types&vocab)/len(types),sentence_coverage_pct=100*sum(all(w in vocab for w in s) for s in sentences)/len(sentences),test_utterances=len(te)))
+        for w,n in Counter(w for w in tokens if w not in lookup[lang]).most_common(): missing.append(dict(language=lang,word=w,count=n))
+        # Random audit of old and new clips, not a calibrated accuracy estimate.
+        for stage,pool in [('pilot',[c for c in langvalid if c['train_order']<=250]),('expansion',[c for c in langvalid if c['train_order']>250])]:
+            for c in rng.sample(pool,min(10,len(pool))): listening.append(dict(language=lang,stage=stage,word=c['word'],audio_path=c['audio_path'],alignment_score=c['alignment_score'],label='',notes=''))
+    write_csv(out/'coverage_curve.csv',results); write_csv(out/'missing_words.csv',missing,fields=['language','word','count'])
+    if not (out/'listening_audit.csv').exists(): write_csv(out/'listening_audit.csv',listening)
+    (out/'README.md').write_text('''# Hindi–English word audio dictionary v1\n\nAudio paths are relative to the parent word_audio_research directory. `word_audio_lookup.json` maps language → normalized word → candidate audio records. `word_chunks.csv` preserves utterance, source revision, original timestamps, sample rate and raw alignment score. `utterances.csv` includes fixed test transcripts (50 per language) and training corpus.\n\nPilot: 250 training utterances per language, previously buffered-shuffled. Expansion: deterministic sequential stream from the same pinned source revisions, excluding pilot/test transcripts, repeated normalized transcripts, digits, and recordings outside 0.5–20 seconds. Thus coverage estimates are for this convenience sample, not population estimates. No speaker identity has been inferred from gender.\n\nStructural checks do not establish acoustic accuracy. Raw alignment scores are not calibrated probabilities; score ordering is only a retrieval heuristic. The listening audit is manual; unfilled labels mean not evaluated. No Rasa or external test corpus is included. Original IndicTTS license applies; do not redistribute audio until permitted.\n''',encoding='utf-8')
+    for r in results: print(r,flush=True)
+    print('Final dictionary:',out,flush=True)
+
+def package(root,archive):
+    out=root/'dictionary_v1'
+    if not (out/'word_audio_lookup.json').exists(): raise RuntimeError('Run finalize first')
+    files=set(p for p in out.rglob('*') if p.is_file())
+    for name in ['utterances.csv','word_chunks.csv']:
+        for r in read_csv(out/name):
+            p=root/r['audio_path']
+            if not p.is_file(): raise RuntimeError(f'Missing {p}')
+            files.add(p)
+    # Preserve all referenced raw pilot and expansion audio for resumability.
+    for name in ['utterances.csv','word_chunks.csv']:
+        for r in read_csv(root/name):
+            p=root/r['audio_path']
+            if p.is_file(): files.add(p)
+    for r in read_states(root/'v1_state'/'collected'):
+        p=root/r['audio_path']
+        if p.is_file(): files.add(p)
+    for state in read_states(root/'v1_state'/'aligned'):
+        for r in state['chunks']:
+            p=root/r['audio_path']
+            if p.is_file(): files.add(p)
+    # Keep original pilot manifests and resumable expansion state as well.
+    for name in ['utterances.csv','word_chunks.csv','alignment_log.csv','coverage.csv','word_audio_lookup.json']:
+        if (root/name).is_file(): files.add(root/name)
+    files.update(p for p in (root/'v1_state').rglob('*.json') if p.is_file())
+    tmp=archive.with_suffix('.tmp')
+    with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as z:
+        for p in sorted(files): z.write(p,p.relative_to(root))
+    with zipfile.ZipFile(tmp) as z:
+        bad=z.testzip()
+        if bad: raise RuntimeError(f'Archive CRC failed for {bad}')
+    tmp.replace(archive)
+    h=hashlib.sha256()
+    with archive.open('rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''): h.update(b)
+    print('Verified archive:',archive,'bytes:',archive.stat().st_size,'SHA256:',h.hexdigest(),flush=True)
+
+if __name__=='__main__':
+    args=PARSER.parse_args()
+    if args.target<250: PARSER.error('target must be >=250')
+    if args.mode=='package': package(args.root,args.archive)
+    else: {'collect':collect,'align':align,'finalize':finalize}[args.mode](args.root,args.target)
