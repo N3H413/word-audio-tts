@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+.env
+.env.*
+data/
+checkpoints/
+outputs/
+*.wav
+*.flac
+*.mp3
+*.zip
+*.pt
+*.safetensors
+.DS_Store
